@@ -378,6 +378,71 @@ def schedule_indexing():
         )
 
 
+@db_periodic_task(
+    huey_crontab(minute='*/12', strict=True,),
+    priority=0,
+    expires=5*60,
+    queue=Val(TaskQueue.NET),
+)
+def requeue_db_locked_tasks():
+    from django.tasks import task_backends
+    from huey.contrib.djhuey import tasks_backend
+
+    HUEY = tasks_backend.HUEY
+    instances = tuple(b for k in task_backends if isinstance((b := task_backends[k]), tasks_backend.HueyBackend) and b.supports_get_result)
+    instance = next(iter(instances)) if instances else None
+    requeued: set[str] = set()
+    shim = tasks_backend._shim
+
+    stats = getattr(HUEY, '_stats', None)
+    if not (instance and stats):
+        return
+
+    _total, errors = stats.search_events(limit=10_000, signal='error')
+    for event in errors:
+        task_id = event.get('task_id')
+        if not task_id or task_id in requeued:
+            continue
+
+        try:
+            result = instance.get_result(task_id)
+        # ruff: ignore[BLE001,S112]
+        except Exception:
+            continue
+
+        if TaskResultStatus.FAILED != result.status:
+            continue
+
+        has_lock_error = any(
+            'database is locked' in err.traceback.lower()
+            for err in result.errors
+        )
+        if not has_lock_error:
+            continue
+
+        kwargs = dict(
+            id=result.id,
+            eta=result.task.run_after,
+            expires=None,
+            priority=result.task.priority,
+            retries=None,
+            retry_backoff=None,
+            retry_delay=None,
+            timeout=None,
+        )
+        kwargs['delay'] = 1 if kwargs['eta'] is None else None
+
+        msg = shim.s(
+            result.task.module_path,
+            tuple(result.args),
+            result.kwargs,
+            **kwargs,
+        )
+
+        HUEY.add_schedule(msg)
+        requeued.add(task_id)
+
+
 def schedule_media_servers_update():
     # Schedule a task to update media servers
     log.info('Scheduling media server updates')
